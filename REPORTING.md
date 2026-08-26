@@ -33,6 +33,7 @@ aggregates usage across calls and exposes these per-session statistics:
 | `cache_invalidations` | Times the prompt cache was invalidated (cache hit → full miss transition), shown in `-d` detail and CSV |
 | `cache_lost_tokens` | Input tokens lost to cache invalidation (previously-cached tokens re-processed at full price) |
 | `cache_lost_cost` | Dollar cost of that loss: lost tokens × (effective full-input rate − effective cache rate) |
+| `context_tokens_at_end` | Total context size (`input + cache_read`) sent to the model on the **final** assistant request — the context in use at the end of the session |
 | `tool_breakdown` | Per-tool call counts + produced output/reasoning tokens (Mode D) |
 
 ---
@@ -108,6 +109,8 @@ pi-session-inspector -N '^debug$' -d
   Messages: 402 (22 user, 193 assistant, 187 tool results)
   Turns:    22
   Duration: 3h 08m 36s
+  Cache invalidations: 3 (250.0K, $0.002000)
+  Context at end of session: 420.0K
   Tokens:
     Input tokens:              3.4M
     Cached input:             26.3M
@@ -229,8 +232,45 @@ pi-session-inspector -s date-asc
 | Flag | Behavior |
 |---|---|
 | `--sessions-dir <PATH>` | Override the sessions directory (default `~/.pi/agent/sessions`) |
+| `--html <PATH>` | Write a self-contained HTML report to `<PATH>` for the matched session(s), then exit |
 | `-h, --help` | Print help |
 | `-V, --version` | Print version |
+
+### HTML report (`--html <PATH>`)
+
+Generates a single self-contained HTML file (no network/CDN needed — open it
+straight from disk) for the session(s) selected by the usual filters. Combine it
+with `-S` (session path) to target one file:
+
+```bash
+pi-session-inspector --html /tmp/report.html -S 'rm-otel-dash-v2'
+```
+
+The page is built for finding **problematic requests** — the ones that sent a
+lot of fresh (non-cached) input tokens or that **invalidated the prompt cache**:
+
+* **Histogram** — one bar per assistant request, sized by that request's fresh
+  `input` tokens (log scale). Bars are colour-coded:
+  * **amber** = large input (above an adaptive per-session threshold),
+  * **red** = this request lost the cache (a red marker below the bar also
+    pinpoints the exact spot).
+* **Click-to-focus** — hovering a bar shows the exact figures; clicking a bar or
+  a red cache-loss marker scrolls to and flashes that request in the timeline.
+* **Timeline** — every assistant request in order, with its usage chips
+  (input / cached / output / reasoning / total / cost), `thinking` block, any
+  assistant text, and each tool call with its JSON arguments and results.
+* **Large request** list (yellow) — the top-five largest-input requests, each as a one-click link (cache losses are shown separately by the cache-loss timeline).
+* **Session stats** — totals plus cache-loss counter, lost tokens and their cost, and the **context used at the end of the session** (the total context, `input + cached`, on the final request).
+* **Context at end** stat in each session's overview and index line shows how big the model's context had grown by the session's last request.
+
+`--html` writes one `<section>` per matched session, so you can aggregate several
+sessions into a single report:
+
+```bash
+pi-session-inspector --html /tmp/both.html -S 'rm-otel-dash-v[28]'
+```
+
+---
 
 ---
 
@@ -262,6 +302,9 @@ pi-session-inspector -f csv -M -R > all_sessions.csv
 # 8. See the per-tool breakdown (call counts + produced output/reasoning)
 pi-session-inspector -T
 pi-session-inspector -T -d -S 'otel-dash.*'   # per-session tool detail
+
+# 9. Generate an HTML report to hunt for large-input / cache-loss requests
+pi-session-inspector --html /tmp/rm-v2.html -S 'rm-otel-dash-v2'
 ```
 
 ---

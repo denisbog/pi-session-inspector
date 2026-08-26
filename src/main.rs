@@ -1,3 +1,4 @@
+mod html;
 mod models;
 mod reporter;
 mod scanner;
@@ -85,6 +86,12 @@ struct Cli {
     /// Output format: table (default), csv
     #[arg(short = 'f', long, default_value = "table")]
     format: String,
+
+    /// Write a self-contained HTML report (histogram + timeline) to this file
+    /// for the matched session(s). Can be combined with the selector flags
+    /// (e.g. -S) to target a single session file.
+    #[arg(long)]
+    html: Option<String>,
 
     /// Print help and the full reporting guide (REPORTING.md)
     #[arg(short = 'h', long)]
@@ -222,6 +229,26 @@ fn main() {
     // Apply limit
     if let Some(limit) = cli.limit {
         results.truncate(limit);
+    }
+
+    // HTML report mode: generate a self-contained report for the matched
+    // session(s) and write it to the requested file, printing the path.
+    if let Some(html_path) = cli.html {
+        let path = std::path::Path::new(&html_path);
+        match html::write_report(path, &results) {
+            Ok(n) => {
+                if n == 0 {
+                    eprintln!("No sessions matched the filters; nothing written.");
+                    std::process::exit(1);
+                }
+                println!("Wrote HTML report for {} session(s) -> {}", n, path.display());
+            }
+            Err(e) => {
+                eprintln!("Error writing HTML report: {}", e);
+                std::process::exit(1);
+            }
+        }
+        return;
     }
 
     let report_opts = reporter::ReportOptions {

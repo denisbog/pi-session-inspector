@@ -41,19 +41,24 @@ pub struct SessionSummary {
     pub compactions: Vec<CompactionUsage>,
     pub branch_summaries: Vec<CompactionUsage>,
     /// Number of times the prompt cache was invalidated during the session.
-    /// Counts a request that completely misses the prompt cache (cache_read == 0)
-    /// after a previous request had hit it, i.e. the cached prefix stopped
-    /// matching and had to be rebuilt at full input price.
+    /// Counts a request that loses more than 3% of the previously-matched
+    /// cache (cache_read drops by more than 3% from a prior hit), i.e. the
+    /// cached prefix stopped matching and had to be rebuilt at full input price.
+    /// A complete miss (cache_read == 0) is just the extreme case (100% loss).
     pub cache_invalidations: u64,
     /// Total input tokens lost to cache invalidation. At each invalidation the
-    /// previously-cached tokens (the preceding request's cache_read) failed to
-    /// match and had to be re-processed at full input price instead of the
-    /// discounted cache rate.
+    /// previously-cached tokens that no longer matched (the drop in cache_read
+    /// from the preceding request) had to be re-processed at full input price
+    /// instead of the discounted cache rate.
     pub cache_lost_tokens: u64,
     /// Dollar cost of the cache-invalidation losses: the lost tokens re-processed
     /// at the session's effective full-input rate minus what they would have cost
     /// at the effective cache-read rate.
     pub cache_lost_cost: f64,
+    /// Total context size (fresh `input` + `cache_read`) sent to the model on the
+    /// final assistant request — i.e. the context being used at the end of the
+    /// session.
+    pub context_tokens_at_end: u64,
     pub provider_breakdown: HashMap<String, ProviderUsage>,
     pub model_breakdown: HashMap<String, ProviderUsage>,
     pub tool_breakdown: HashMap<String, ToolUsage>,
@@ -332,9 +337,27 @@ pub fn list_session_paths(
     Ok(paths)
 }
 
-fn parse_session_file(path: &Path) -> io::Result<SessionSummary> {
+/// Parse every valid entry from a session `.jsonl` file in file order. Malformed
+/// lines are skipped (matching the tolerant behaviour of the aggregate scan).
+pub fn parse_entries(path: &Path) -> io::Result<Vec<SessionEntry>> {
     let file = fs::File::open(path)?;
     let reader = io::BufReader::new(file);
+    let mut entries = Vec::new();
+    for line in reader.lines() {
+        let line = line?;
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Ok(entry) = serde_json::from_str::<SessionEntry>(trimmed) {
+            entries.push(entry);
+        }
+    }
+    Ok(entries)
+}
+
+fn parse_session_file(path: &Path) -> io::Result<SessionSummary> {
+    let entries = parse_entries(path)?;
 
     let mut session_id = String::new();
     let mut cwd = String::new();
@@ -361,23 +384,15 @@ fn parse_session_file(path: &Path) -> io::Result<SessionSummary> {
     let mut provider_breakdown: HashMap<String, ProviderUsage> = HashMap::new();
     let mut model_breakdown: HashMap<String, ProviderUsage> = HashMap::new();
     let mut tool_breakdown: HashMap<String, ToolUsage> = HashMap::new();
-    let mut last_cache_hit = false;
-    let mut prev_cache_read: u64 = 0;
     let mut cache_invalidations: u64 = 0;
     let mut cache_lost_tokens: u64 = 0;
+    let mut cache_tracker = CacheTracker::default();
+    // Context (fresh input + cached) sent on the most recent assistant request;
+    // this is the last assistant message's total input, i.e. the context in use
+    // at the end of the session.
+    let mut context_tokens_at_end: u64 = 0;
 
-    for line in reader.lines() {
-        let line = line?;
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-
-        let entry: SessionEntry = match serde_json::from_str(trimmed) {
-            Ok(e) => e,
-            Err(_) => continue,
-        };
-
+    for entry in entries {
         match entry {
             SessionEntry::SessionHeader(header) => {
                 session_id = header.id;
@@ -420,13 +435,12 @@ fn parse_session_file(path: &Path) -> io::Result<SessionSummary> {
                                 usage,
                                 &mut tool_breakdown,
                             );
-                            record_cache_state(
-                                usage,
-                                &mut last_cache_hit,
-                                &mut prev_cache_read,
-                                &mut cache_invalidations,
-                                &mut cache_lost_tokens,
-                            );
+                            let obs = cache_tracker.record(usage);
+                            if obs.is_invalidation {
+                                cache_invalidations += 1;
+                                cache_lost_tokens += obs.lost_tokens;
+                            }
+                            context_tokens_at_end = usage.input + usage.cache_read;
                         }
                     }
                     AgentMessage::User(_) => {
@@ -452,13 +466,11 @@ fn parse_session_file(path: &Path) -> io::Result<SessionSummary> {
                                 None,
                                 None,
                             );
-                            record_cache_state(
-                                usage,
-                                &mut last_cache_hit,
-                                &mut prev_cache_read,
-                                &mut cache_invalidations,
-                                &mut cache_lost_tokens,
-                            );
+                            let obs = cache_tracker.record(usage);
+                            if obs.is_invalidation {
+                                cache_invalidations += 1;
+                                cache_lost_tokens += obs.lost_tokens;
+                            }
                         }
                     }
                     _ => {}
@@ -557,6 +569,7 @@ fn parse_session_file(path: &Path) -> io::Result<SessionSummary> {
         cache_invalidations,
         cache_lost_tokens,
         cache_lost_cost,
+        context_tokens_at_end,
         provider_breakdown,
         model_breakdown,
         tool_breakdown,
@@ -601,36 +614,64 @@ fn add_tool_usage(
     }
 }
 
+/// Tracks the running prompt-cache state across a session so that each request
+/// can be classified as a cache hit or a cache invalidation, and so the HTML
+/// report and the aggregate stats stay perfectly in sync.
+#[derive(Debug, Default, Clone)]
+pub struct CacheTracker {
+    last_hit: bool,
+    prev_cache_read: u64,
+}
+
+/// Threshold for what counts as a cache loss: a request is flagged as
+/// invalidating the cache when more than this fraction of the previously-matched
+/// prefix stops matching (i.e. `cache_read` drops by more than this fraction).
+pub const CACHE_LOSS_THRESHOLD: f64 = 0.03; // 3%
+
+/// The per-request outcome of running [`CacheTracker::record`].
+#[derive(Debug, Clone, Copy)]
+pub struct CacheObservation {
+    /// True when this request lost more than 3% of the previously-matched cache.
+    pub is_invalidation: bool,
+    /// Number of tokens that dropped out of the cache (`prev - current`, >0 only
+    /// when `is_invalidation`).
+    pub lost_tokens: u64,
+}
+
 /// Track whether the prompt cache was invalidated by the request described by
-/// `usage`. Also advances the running `last_hit` state used by later calls.
+/// `usage`. Also advances the running state used by later calls.
 ///
-/// A cache invalidation is counted when a request *completely* misses the prompt
-/// cache (`cache_read == 0`) after a previous request had hit it (`cache_read > 0`
-/// or `cache_write > 0`). At that moment the previously-cached prefix no longer
-/// matched, so the cache had to be rebuilt — the full-price re-write. Providers
-/// that expose an explicit write/miss counter (Anthropic `cache_creation`, DeepSeek
-/// cache-miss tokens) collapse into the same rule, because a request the model
-/// chose to re-cache also disquals as a hit.
+/// A cache invalidation is counted when a request that previously had a cache
+/// hit (`cache_read > 0` or `cache_write > 0`) loses more than 3% of the
+/// previously-matched prefix on the next request (its `cache_read` drops by more
+/// than 3% from the preceding request's `cache_read`). At that point the cached
+/// prefix stopped matching, so it had to be rebuilt — the full-price re-write.
+/// cached prefix no longer matched, so it had to be rebuilt — the full-price
+/// re-write. A complete miss (`cache_read == 0`) is just the 100%-loss extreme.
 ///
-/// `lost_tokens` accumulates the tokens lost to each invalidation: the preceding
-/// request's `cache_read`, which were being served from cache at the discounted
-/// rate and now must be re-processed at full input price.
+/// `lost_tokens` is the amount by which `cache_read` dropped (preceding minus
+/// current), i.e. the cached tokens that stopped matching and had to be
+/// re-processed at full input price instead of the discounted cache rate.
 ///
 /// Note: some providers (e.g. deepinfra's DeepSeek) never populate `cache_write`;
-/// for them this hit→miss transition is the only observable invalidation signal.
-fn record_cache_state(
-    usage: &Usage,
-    last_hit: &mut bool,
-    prev_cache_read: &mut u64,
-    invalidations: &mut u64,
-    lost_tokens: &mut u64,
-) {
-    if *last_hit && usage.cache_read == 0 {
-        *invalidations += 1;
-        *lost_tokens += *prev_cache_read;
+/// for them this loss-of-cache transition is the only observable invalidation signal.
+impl CacheTracker {
+    pub fn record(&mut self, usage: &Usage) -> CacheObservation {
+        let mut obs = CacheObservation {
+            is_invalidation: false,
+            lost_tokens: 0,
+        };
+        if self.last_hit && self.prev_cache_read > 0 {
+            let lost = self.prev_cache_read.saturating_sub(usage.cache_read);
+            if lost as f64 / self.prev_cache_read as f64 > CACHE_LOSS_THRESHOLD {
+                obs.is_invalidation = true;
+                obs.lost_tokens = lost;
+            }
+        }
+        self.prev_cache_read = usage.cache_read;
+        self.last_hit = usage.cache_read > 0 || usage.cache_write > 0;
+        obs
     }
-    *prev_cache_read = usage.cache_read;
-    *last_hit = usage.cache_read > 0 || usage.cache_write > 0;
 }
 
 fn parse_iso_epoch(iso: &str) -> Option<i64> {

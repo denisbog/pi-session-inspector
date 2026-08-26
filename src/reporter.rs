@@ -296,6 +296,7 @@ fn print_session_detail(idx: usize, s: &SessionSummary, _opts: &ReportOptions) {
         s.cache_invalidations,
         format_tokens(s.cache_lost_tokens),
         s.cache_lost_cost);
+    println!("  Context at end of session: {}", format_tokens(s.context_tokens_at_end));
     println!("  Tokens:");
     println!(
         "    Input tokens:      {:>12}",
@@ -434,6 +435,7 @@ fn report_csv(results: &[SessionSummary], opts: &ReportOptions) {
         "cache_invalidations",
         "cache_lost_tokens",
         "cache_lost_cost",
+        "context_tokens_at_end",
     ];
     if opts.per_provider {
         headers.push("provider_breakdown");
@@ -473,6 +475,7 @@ fn report_csv(results: &[SessionSummary], opts: &ReportOptions) {
             s.cache_invalidations.to_string(),
             s.cache_lost_tokens.to_string(),
             format!("{:.6}", s.cache_lost_cost),
+            s.context_tokens_at_end.to_string(),
         ];
 
         if opts.per_provider {
