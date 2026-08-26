@@ -40,8 +40,23 @@ pub struct SessionSummary {
     pub tool_result_count: usize,
     pub compactions: Vec<CompactionUsage>,
     pub branch_summaries: Vec<CompactionUsage>,
+    /// Number of times the prompt cache was invalidated during the session.
+    /// Counts a request that completely misses the prompt cache (cache_read == 0)
+    /// after a previous request had hit it, i.e. the cached prefix stopped
+    /// matching and had to be rebuilt at full input price.
+    pub cache_invalidations: u64,
+    /// Total input tokens lost to cache invalidation. At each invalidation the
+    /// previously-cached tokens (the preceding request's cache_read) failed to
+    /// match and had to be re-processed at full input price instead of the
+    /// discounted cache rate.
+    pub cache_lost_tokens: u64,
+    /// Dollar cost of the cache-invalidation losses: the lost tokens re-processed
+    /// at the session's effective full-input rate minus what they would have cost
+    /// at the effective cache-read rate.
+    pub cache_lost_cost: f64,
     pub provider_breakdown: HashMap<String, ProviderUsage>,
     pub model_breakdown: HashMap<String, ProviderUsage>,
+    pub tool_breakdown: HashMap<String, ToolUsage>,
 }
 
 #[derive(Debug, Clone)]
@@ -61,6 +76,20 @@ pub struct ProviderUsage {
     pub reasoning: u64,
     pub cost: f64,
     pub calls: usize,
+}
+
+/// Per-tool usage, attributed from the assistant turns that issued each call.
+/// Only output/reasoning tokens are reported (an even split of the turn's output
+/// across the tool calls it made). Input/consumed tokens are intentionally NOT
+/// attributed here because they do not map cleanly to individual tools.
+#[derive(Debug, Clone, Default)]
+pub struct ToolUsage {
+    /// Number of times the tool was called.
+    pub calls: usize,
+    /// Output tokens produced to issue calls to this tool.
+    pub output: u64,
+    /// Reasoning (thinking) tokens produced while issuing calls to this tool.
+    pub reasoning: u64,
 }
 
 pub fn scan(options: &ScanOptions) -> io::Result<Vec<SessionSummary>> {
@@ -331,6 +360,11 @@ fn parse_session_file(path: &Path) -> io::Result<SessionSummary> {
     let mut branch_summaries: Vec<CompactionUsage> = Vec::new();
     let mut provider_breakdown: HashMap<String, ProviderUsage> = HashMap::new();
     let mut model_breakdown: HashMap<String, ProviderUsage> = HashMap::new();
+    let mut tool_breakdown: HashMap<String, ToolUsage> = HashMap::new();
+    let mut last_cache_hit = false;
+    let mut prev_cache_read: u64 = 0;
+    let mut cache_invalidations: u64 = 0;
+    let mut cache_lost_tokens: u64 = 0;
 
     for line in reader.lines() {
         let line = line?;
@@ -379,6 +413,20 @@ fn parse_session_file(path: &Path) -> io::Result<SessionSummary> {
                                 assistant.provider.as_deref(),
                                 assistant.model.as_deref(),
                             );
+                            // Attribute this turn's produced output/reasoning tokens
+                            // to the tools it called (evenly split across the calls).
+                            add_tool_usage(
+                                assistant,
+                                usage,
+                                &mut tool_breakdown,
+                            );
+                            record_cache_state(
+                                usage,
+                                &mut last_cache_hit,
+                                &mut prev_cache_read,
+                                &mut cache_invalidations,
+                                &mut cache_lost_tokens,
+                            );
                         }
                     }
                     AgentMessage::User(_) => {
@@ -403,6 +451,13 @@ fn parse_session_file(path: &Path) -> io::Result<SessionSummary> {
                                 &mut model_breakdown,
                                 None,
                                 None,
+                            );
+                            record_cache_state(
+                                usage,
+                                &mut last_cache_hit,
+                                &mut prev_cache_read,
+                                &mut cache_invalidations,
+                                &mut cache_lost_tokens,
                             );
                         }
                     }
@@ -464,6 +519,18 @@ fn parse_session_file(path: &Path) -> io::Result<SessionSummary> {
         _ => 0,
     };
 
+    // Cost of the tokens lost to invalidation: re-processed at the effective full
+    // input rate, minus what they would have cost at the effective cache-read rate.
+    // Rates are derived from the session's own totals so they reflect the models
+    // actually used.
+    let cache_lost_cost = if cache_lost_tokens > 0 && input_tokens > 0 && cached_input_tokens > 0 {
+        let input_rate = cost_input / input_tokens as f64;
+        let cache_rate = cost_cached / cached_input_tokens as f64;
+        ((input_rate - cache_rate).max(0.0)) * cache_lost_tokens as f64
+    } else {
+        0.0
+    };
+
     Ok(SessionSummary {
         session_id,
         session_file: path.to_path_buf(),
@@ -487,9 +554,83 @@ fn parse_session_file(path: &Path) -> io::Result<SessionSummary> {
         tool_result_count,
         compactions,
         branch_summaries,
+        cache_invalidations,
+        cache_lost_tokens,
+        cache_lost_cost,
         provider_breakdown,
         model_breakdown,
+        tool_breakdown,
     })
+}
+
+/// Distribute an assistant turn's produced output (and reasoning) tokens evenly
+/// across the tools called by that turn. Reasoning is billed as output for
+/// deepseek, so both are attributed the same way. Only used to report produced
+/// tokens; input/consumed tokens are deliberately not attributed per tool.
+fn add_tool_usage(
+    assistant: &crate::models::AssistantMessage,
+    usage: &Usage,
+    tool_breakdown: &mut HashMap<String, ToolUsage>,
+) {
+    let calls: Vec<&str> = assistant
+        .content
+        .iter()
+        .filter_map(|c| match c {
+            crate::models::ContentBlock::ToolCall { name, .. } => Some(name.as_str()),
+            _ => None,
+        })
+        .collect();
+
+    if calls.is_empty() {
+        return;
+    }
+
+    let n = calls.len() as u64;
+    let out_base = usage.output / n;
+    let out_rem = usage.output % n;
+    let rea_base = usage.reasoning / n;
+    let rea_rem = usage.reasoning % n;
+
+    for (i, name) in calls.into_iter().enumerate() {
+        let entry = tool_breakdown.entry(name.to_string()).or_default();
+        entry.calls += 1;
+        // Give any integer division remainder to the first call so the per-tool
+        // totals exactly match the session output/reasoning totals.
+        entry.output += out_base + if i == 0 { out_rem } else { 0 };
+        entry.reasoning += rea_base + if i == 0 { rea_rem } else { 0 };
+    }
+}
+
+/// Track whether the prompt cache was invalidated by the request described by
+/// `usage`. Also advances the running `last_hit` state used by later calls.
+///
+/// A cache invalidation is counted when a request *completely* misses the prompt
+/// cache (`cache_read == 0`) after a previous request had hit it (`cache_read > 0`
+/// or `cache_write > 0`). At that moment the previously-cached prefix no longer
+/// matched, so the cache had to be rebuilt — the full-price re-write. Providers
+/// that expose an explicit write/miss counter (Anthropic `cache_creation`, DeepSeek
+/// cache-miss tokens) collapse into the same rule, because a request the model
+/// chose to re-cache also disquals as a hit.
+///
+/// `lost_tokens` accumulates the tokens lost to each invalidation: the preceding
+/// request's `cache_read`, which were being served from cache at the discounted
+/// rate and now must be re-processed at full input price.
+///
+/// Note: some providers (e.g. deepinfra's DeepSeek) never populate `cache_write`;
+/// for them this hit→miss transition is the only observable invalidation signal.
+fn record_cache_state(
+    usage: &Usage,
+    last_hit: &mut bool,
+    prev_cache_read: &mut u64,
+    invalidations: &mut u64,
+    lost_tokens: &mut u64,
+) {
+    if *last_hit && usage.cache_read == 0 {
+        *invalidations += 1;
+        *lost_tokens += *prev_cache_read;
+    }
+    *prev_cache_read = usage.cache_read;
+    *last_hit = usage.cache_read > 0 || usage.cache_write > 0;
 }
 
 fn parse_iso_epoch(iso: &str) -> Option<i64> {

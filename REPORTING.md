@@ -30,6 +30,10 @@ aggregates usage across calls and exposes these per-session statistics:
 | `price` / `cost` | Dollar cost of all usage |
 | `cost_input` / `cost_output` / `cost_cached` | Price broken down by billing component (see Mode B) |
 | `messages` / `calls` | Message and assistant-call counts |
+| `cache_invalidations` | Times the prompt cache was invalidated (cache hit → full miss transition), shown in `-d` detail and CSV |
+| `cache_lost_tokens` | Input tokens lost to cache invalidation (previously-cached tokens re-processed at full price) |
+| `cache_lost_cost` | Dollar cost of that loss: lost tokens × (effective full-input rate − effective cache rate) |
+| `tool_breakdown` | Per-tool call counts + produced output/reasoning tokens (Mode D) |
 
 ---
 
@@ -61,7 +65,7 @@ Selectors can be combined — filters stack (AND).
 ## 3. Reporting modes
 
 The output format is controlled by `-f, --format` (`table` or `csv`), and the amount
-of detail by `-d / -M / -R`.
+of detail by `-d / -M / -R / -T`.
 
 ### Mode A — Summary table (default)
 
@@ -87,7 +91,8 @@ Total: 1 sessions, 40 messages, 20 assistant calls (33.0K in / 329.7K cached / 1
 Per-session deep dive: id, file, project, name, turns, duration, input / cached /
 output / reasoning / total tokens, a **price breakdown** (cost split into input,
 cached, and output with effective per-million rates, plus an estimated reasoning
-share), and a per-model breakdown.
+share), a per-model breakdown, and a **per-tool breakdown** of which tools were
+called and how much output/reasoning each produced.
 
 ```bash
 pi-session-inspector -N '^debug$' -d
@@ -149,10 +154,44 @@ deepseek-ai/DeepSeek-V4-Flash-0731        ...             ...        ...
 `-R` and `-M` can be combined with `-d` to get both the aggregate rollup and the
 per-session detail.
 
-### Mode D — CSV export (`-f csv`)
+### Mode D — Tool breakdown (`-T`, `--per-tool`)
 
-Machine-readable output with one row per session. Extend with `-R` / `-M` to add
-provider/`model_breakdown` columns.
+Append a per-tool breakdown (across all matched sessions) that shows how many
+times each tool was called and how many output/reasoning tokens the model
+produced to issue those calls:
+
+```bash
+pi-session-inspector -T
+pi-session-inspector -T -d   # also print each session's own tool breakdown
+```
+
+```
+Tool breakdown (all sessions):
+Tool                               Calls       Output    Reasoning     Out+Reas
+--------------------------------------------------------------------------------
+bash                                 447       273.9K       101.7K       375.6K
+edit                                  36        46.6K        21.1K        67.7K
+write                                 18        56.3K         5.2K        61.5K
+...
+```
+
+Attribution rules (kept deliberately simple and reliable):
+- `Output` / `Reasoning` are the tokens the model generated to issue each tool
+  call, computed by **evenly splitting** each assistant turn's `output` across the
+  tool calls made in that turn (any integer-division remainder goes to the first
+  call so the per-tool totals exactly match the session totals).
+- **Consumed/input tokens are intentionally NOT attributed per tool** — input
+  deltas don't map cleanly to individual tool results (they include cache-miss
+  re-reads, prompt context, etc.), so attributing them would be misleading.
+  Use the tool's `Calls` column as the accurate measure of consumption.
+
+The same breakdown is shown per-session in `-d` detail mode, and added as a
+`tool_breakdown` column in CSV with `-T -f csv`.
+
+### Mode E — CSV export (`-f csv`)
+
+Machine-readable output with one row per session. Extend with `-R` / `-M` / `-T`
+to add provider / `model_breakdown` / `tool_breakdown` columns.
 
 ```bash
 pi-session-inspector -N '^debug$' -f csv
@@ -219,6 +258,10 @@ pi-session-inspector -S 'firstmate.*2026-08-07' -d
 
 # 7. Export to CSV for spreadsheets
 pi-session-inspector -f csv -M -R > all_sessions.csv
+
+# 8. See the per-tool breakdown (call counts + produced output/reasoning)
+pi-session-inspector -T
+pi-session-inspector -T -d -S 'otel-dash.*'   # per-session tool detail
 ```
 
 ---
@@ -233,10 +276,31 @@ pi-session-inspector -f csv -M -R > all_sessions.csv
   characters. Invalid patterns fail fast with an error.
 - **Cached input** = `cache_read + cache_write`; it is a separate component from
   `input`, not included in `input` sum.
+- **Cache invalidations** counts the requests that fully missed the prompt cache
+  (`cache_read == 0`) after a previous request had hit it — i.e. the cached prefix
+  no longer matched and had to be rebuilt at full input price. Only requests that
+  carry `usage` are considered. Note that some providers (e.g. deepinfra's
+  DeepSeek) never populate `cache_write`; for them this hit→miss transition is the
+  only observable invalidation signal.
+- **Cache lost tokens** accompany each invalidation: the previously-cached tokens
+  (the preceding request's `cache_read`) that dropped from the discounted cache
+  rate down to full-price re-processing. Shown in `-d` as `Cache invalidations: N (X)`
+  and in the `cache_lost_tokens` CSV column.
+- **Cache lost cost** prices those lost tokens: the effective full-input rate minus
+  the effective cache-read rate, both derived from the session's own totals
+  (`cost_input/input` and `cost_cached/cached_input`), times the lost tokens. This
+  is the extra money paid because the cache was invalidated rather than hit. It is
+  exposed in `-d` (`Cache invalidations: N (X, $Y)`) and the `cache_lost_cost` CSV
+  column, and it varies with the model: a lost Pro-cached request costs far more
+  than a lost Flash-cached one.
 - **Reasoning / price breakdown (`-d`)**: reasoning tokens are surfaced separately
   (deepseek reports them; many providers don't, so they read as `0`). Reasoning is
   billed as `output`, so the reasoning cost line in the `-d` breakdown is an
   **estimate** computed proportionally to its share of output tokens — it is not a
   separate line item in the raw usage.
 - **`--list-*` modes** exit immediately and cannot be combined with `-d`, `-M`,
-  `-R`, `-n`, or `-f`.
+  `-R`, `-T`, `-n`, or `-f`.
+- **Tool breakdown (`-T`) attribution**: `Output`/`Reasoning` per tool are produced
+  tokens, evenly split across the tool calls in each turn (see Mode D). Consumed/
+  input tokens are **not** attributed per tool — use the `Calls` count as the
+  accurate measure of what each tool consumed.

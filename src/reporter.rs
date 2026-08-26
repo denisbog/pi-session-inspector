@@ -20,6 +20,7 @@ pub struct ReportOptions {
     pub detail: bool,
     pub per_model: bool,
     pub per_provider: bool,
+    pub per_tool: bool,
     pub format: Format,
 }
 
@@ -218,6 +219,61 @@ fn report_table(results: &[SessionSummary], opts: &ReportOptions) {
             print_session_detail(i + 1, s, opts);
         }
     }
+
+    // Grand tool breakdown (call counts + produced output/reasoning tokens).
+    // Input/consumed tokens are not attributed per tool (see ToolUsage docs).
+    if opts.per_tool {
+        println!();
+        println!("{}", "Tool breakdown (all sessions):".bold().underline());
+        let mut tool_totals: std::collections::HashMap<String, crate::scanner::ToolUsage> =
+            std::collections::HashMap::new();
+        for s in results {
+            for (tool, usage) in &s.tool_breakdown {
+                let entry = tool_totals.entry(tool.clone()).or_default();
+                entry.calls += usage.calls;
+                entry.output += usage.output;
+                entry.reasoning += usage.reasoning;
+            }
+        }
+        let mut tools: Vec<_> = tool_totals.into_iter().collect();
+        tools.sort_by(|a, b| b.1.calls.cmp(&a.1.calls));
+
+        println!(
+            "{:<32} {:>7} {:>12} {:>12} {:>12}",
+            "Tool", "Calls", "Output", "Reasoning", "Out+Reas"
+        );
+        println!("{}", "-".repeat(80));
+        for (tool, usage) in &tools {
+            println!(
+                "{:<32} {:>7} {:>12} {:>12} {:>12}",
+                truncate_str(tool, 32),
+                usage.calls,
+                format_tokens(usage.output),
+                format_tokens(usage.reasoning),
+                format_tokens(usage.output + usage.reasoning)
+            );
+        }
+        println!(
+            "{:<32} {:>7} {:>12} {:>12} {:>12}",
+            "Total",
+            tools.iter().map(|t| t.1.calls).sum::<usize>(),
+            format_tokens(tools.iter().map(|t| t.1.output).sum::<u64>()),
+            format_tokens(tools.iter().map(|t| t.1.reasoning).sum::<u64>()),
+            format_tokens(
+                tools
+                    .iter()
+                    .map(|t| t.1.output + t.1.reasoning)
+                    .sum::<u64>()
+            )
+        );
+        println!(
+            "{}",
+            "Note: output/reasoning are the tokens the model produced to issue each \
+             tool call (evenly split per turn). Consumed/input tokens are not attributed \
+             per tool."
+                .dimmed()
+        );
+    }
 }
 
 fn print_session_detail(idx: usize, s: &SessionSummary, _opts: &ReportOptions) {
@@ -236,6 +292,10 @@ fn print_session_detail(idx: usize, s: &SessionSummary, _opts: &ReportOptions) {
     );
     println!("  Turns:    {}", s.turns);
     println!("  Duration: {}", format_duration(s.duration_secs));
+    println!("  Cache invalidations: {} ({}, ${:.6})",
+        s.cache_invalidations,
+        format_tokens(s.cache_lost_tokens),
+        s.cache_lost_cost);
     println!("  Tokens:");
     println!(
         "    Input tokens:      {:>12}",
@@ -326,6 +386,27 @@ fn print_session_detail(idx: usize, s: &SessionSummary, _opts: &ReportOptions) {
                 format_tokens(usage.reasoning));
         }
     }
+
+    if !s.tool_breakdown.is_empty() {
+        println!("  Tool breakdown (calls + produced output/reasoning):");
+        let mut tools: Vec<_> = s.tool_breakdown.iter().collect();
+        tools.sort_by(|a, b| b.1.calls.cmp(&a.1.calls));
+        for (tool, usage) in &tools {
+            println!(
+                "    {:<35} {:>5} calls  out {} / reasoning {}",
+                truncate_str(tool, 35),
+                usage.calls,
+                format_tokens(usage.output),
+                format_tokens(usage.reasoning)
+            );
+        }
+        println!(
+            "    {}",
+            "(output/reasoning split evenly across the calls in each turn; \
+             consumed/input tokens not attributed per tool)"
+                .dimmed()
+        );
+    }
 }
 
 fn report_csv(results: &[SessionSummary], opts: &ReportOptions) {
@@ -350,12 +431,18 @@ fn report_csv(results: &[SessionSummary], opts: &ReportOptions) {
         "tool_result_count",
         "compaction_count",
         "branch_summary_count",
+        "cache_invalidations",
+        "cache_lost_tokens",
+        "cache_lost_cost",
     ];
     if opts.per_provider {
         headers.push("provider_breakdown");
     }
     if opts.per_model {
         headers.push("model_breakdown");
+    }
+    if opts.per_tool {
+        headers.push("tool_breakdown");
     }
     println!("{}", headers.join(","));
 
@@ -383,6 +470,9 @@ fn report_csv(results: &[SessionSummary], opts: &ReportOptions) {
             s.tool_result_count.to_string(),
             s.compactions.len().to_string(),
             s.branch_summaries.len().to_string(),
+            s.cache_invalidations.to_string(),
+            s.cache_lost_tokens.to_string(),
+            format!("{:.6}", s.cache_lost_cost),
         ];
 
         if opts.per_provider {
@@ -410,6 +500,14 @@ fn report_csv(results: &[SessionSummary], opts: &ReportOptions) {
                 })
                 .collect();
             fields.push(mb.join("; "));
+        }
+        if opts.per_tool {
+            let tb: Vec<String> = s
+                .tool_breakdown
+                .iter()
+                .map(|(k, v)| format!("{}:{}c/{}o/{}r", k, v.calls, v.output, v.reasoning))
+                .collect();
+            fields.push(tb.join("; "));
         }
         println!("{}", fields.join(","));
     }

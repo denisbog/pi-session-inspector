@@ -10,9 +10,9 @@ use scanner::scan;
 ///
 /// Full reporting guide with examples: see REPORTING.md in the project root.
 /// Reporting modes: summary table (default), detail (-d), per-model (-M),
-/// per-provider (-R), and CSV export (-f csv). Select by project (-p), named
-/// session (-N), session file path (-S), provider (-P) or model (-m); discover
-/// available values with --list-names / --list-projects / --list-session-paths.
+/// per-provider (-R), per-tool (-T), and CSV export (-f csv). Select by project
+/// (-p), named session (-N), session file path (-S), provider (-P) or model (-m);
+/// discover available values with --list-names / --list-projects / --list-session-paths.
 #[derive(Parser)]
 #[command(name = "pi-inspect")]
 #[command(version, about, long_about)]
@@ -69,6 +69,10 @@ struct Cli {
     /// Show per-provider breakdown
     #[arg(short = 'R', long)]
     per_provider: bool,
+
+    /// Show per-tool breakdown (call counts + output/reasoning tokens produced)
+    #[arg(short = 'T', long)]
+    per_tool: bool,
 
     /// Sort summary: token-desc, token-asc, cost-desc, cost-asc, date-desc, date-asc
     #[arg(short = 's', long, default_value = "date-desc")]
@@ -224,6 +228,7 @@ fn main() {
         detail: cli.detail,
         per_model: cli.per_model,
         per_provider: cli.per_provider,
+        per_tool: cli.per_tool,
         format: reporter::Format::from_str(&cli.format),
     };
 
